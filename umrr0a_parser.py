@@ -236,26 +236,99 @@ def parse_uat_response(data):
 
 
 def parse_timing_info(data):
-    """Parse UMRR-0A timing/sync message (CAN ID 0x2FF).
+    """Parse UMRR-0A high-resolution timing message (CAN ID 0x2FF).
 
-    Observed layout:
-      bytes 0-3: counter or ID (big-endian u32, slowly changing)
-      bytes 4-7: sub-counter or timestamp (big-endian u32, rapidly changing)
+    Observed layout (verified against 0x500 uptime):
+      bytes 0-1: header/padding (constant 0x0000)
+      bytes 2-5: high-resolution hardware timer (big-endian u32, 125 kHz clock)
+      bytes 6-7: sub-field / flags (u16 big-endian)
+
+    The 125 kHz timer gives ~8 µs resolution.
+    Timer_value / 125000 = uptime in seconds (matches 0x500).
     """
     if len(data) < 8:
         return {"raw": data.hex()}
 
-    field1 = struct.unpack_from('>I', data, 0)[0]
-    field2 = struct.unpack_from('>I', data, 4)[0]
+    hr_timer = struct.unpack_from('>I', data, 2)[0]
+    sub_field = struct.unpack_from('>H', data, 6)[0]
+    uptime_s = hr_timer / 125000.0
     return {
-        "field1": f"0x{field1:08X}",
-        "field2": f"0x{field2:08X}",
+        "hr_timer_ticks": hr_timer,
+        "hr_timer_uptime_s": round(uptime_s, 4),
+        "sub_field": sub_field,
+        "raw": data.hex(),
+    }
+
+
+def parse_trigger_active_params(data):
+    """Parse trigger_rd_active_parameter (CAN ID 0x782).
+
+    8 bytes containing measurement zone / range-speed window parameters.
+      bytes 0-1: parameter A (big-endian u16) — likely min range related
+      bytes 2-3: parameter B (big-endian u16) — likely max range (x0.01m)
+      bytes 4-5: parameter C (big-endian u16) — likely min speed related
+      bytes 6-7: parameter D (big-endian u16) — likely max speed related
+    """
+    if len(data) < 8:
+        return {"raw": data.hex()}
+
+    param_a = struct.unpack_from('>H', data, 0)[0]
+    param_b = struct.unpack_from('>H', data, 2)[0]
+    param_c = struct.unpack_from('>H', data, 4)[0]
+    param_d = struct.unpack_from('>H', data, 6)[0]
+    return {
+        "param_a": param_a,
+        "param_b": param_b,
+        "range_max_raw": param_b,
+        "param_c": param_c,
+        "param_d": param_d,
+        "raw": data.hex(),
+    }
+
+
+def parse_trigger_rd(data, sub_length):
+    """Parse trigger_rd sub-messages (CAN ID 0x783, variable length)."""
+    return {
+        "sub_length": sub_length,
+        "raw": data.hex(),
+        "bytes": [f"0x{b:02X}" for b in data],
+    }
+
+
+def parse_signal_info(data):
+    """Parse signal_info / uptime split (CAN ID 0x785).
+
+    7 bytes (verified against 0x500 uptime):
+      bytes 0-1: uptime milliseconds within current second (big-endian u16, 0-999)
+      bytes 2-3: spare (constant 0x0000)
+      bytes 4-5: uptime whole seconds (big-endian u16)
+      byte 6: spare (constant 0x00)
+
+    Uptime_ms = bytes[4:6] * 1000 + bytes[0:2]
+    This matches 0x500 time_since_start_ms exactly.
+    """
+    if len(data) < 7:
+        return {"raw": data.hex()}
+
+    ms_part = struct.unpack_from('>H', data, 0)[0]
+    seconds_part = struct.unpack_from('>H', data, 4)[0]
+    uptime_ms = seconds_part * 1000 + ms_part
+    return {
+        "uptime_seconds": seconds_part,
+        "uptime_ms_part": ms_part,
+        "uptime_total_ms": uptime_ms,
         "raw": data.hex(),
     }
 
 
 def parse_statistics_info(data, can_id):
-    """Parse statistics messages (CAN IDs 0x780-0x786)."""
+    """Parse statistics messages (CAN IDs 0x780-0x786) by sub-type."""
+    if can_id == 0x782:
+        return parse_trigger_active_params(data)
+    elif can_id == 0x783:
+        return parse_trigger_rd(data, len(data))
+    elif can_id == 0x785:
+        return parse_signal_info(data)
     return {
         "can_id": f"0x{can_id:03X}",
         "raw": data.hex(),
@@ -280,6 +353,10 @@ def parse_can_message(can_id, data):
         return ("OBJECT_DATA", parse_object_data_xy_speed_heading(data, obj_index))
     elif can_id == 0x700:
         return ("UAT_RESPONSE", parse_uat_response(data))
+    elif can_id == 0x782:
+        return ("TRIGGER_PARAMS", parse_trigger_active_params(data))
+    elif can_id == 0x785:
+        return ("SIGNAL_INFO", parse_signal_info(data))
     elif 0x780 <= can_id <= 0x786:
         return ("STATISTICS", parse_statistics_info(data, can_id))
     else:
@@ -465,13 +542,15 @@ class RadarReader:
         """Find the next complete frame in the buffer."""
         # Try legacy frame first (0xCA 0xCB 0xCC 0xCD ... 0xEA 0xEB 0xEC 0xED)
         legacy_start = self.buffer.find(LEGACY_START)
-        # Try STP frame (0x7E ...)
-        stp_start = self.buffer.find(bytes([STP_START]))
 
-        # Choose whichever comes first
-        if legacy_start >= 0 and (stp_start < 0 or legacy_start <= stp_start):
-            return self._try_parse_legacy_frame(legacy_start)
-        elif stp_start >= 0:
+        if legacy_start >= 0:
+            result = self._try_parse_legacy_frame(legacy_start)
+            if result is not None:
+                return result
+
+        # Only try STP if no legacy frame found
+        stp_start = self.buffer.find(bytes([STP_START]))
+        if stp_start >= 0 and (legacy_start < 0 or stp_start < legacy_start):
             return self._try_parse_stp_frame(stp_start)
 
         return None
@@ -538,7 +617,13 @@ class RadarReader:
             self.stats[f'msg_{msg_type}'] += 1
 
             if msg_type == "TIMING_INFO":
-                print(f"  [{msg_type}] CAN 0x{can_id:03X} | {parsed['field1']} {parsed['field2']}")
+                print(f"  [{msg_type}] CAN 0x{can_id:03X} | hr_timer={parsed['hr_timer_ticks']} ({parsed['hr_timer_uptime_s']}s)")
+
+            elif msg_type == "TRIGGER_PARAMS":
+                print(f"  [{msg_type}] CAN 0x{can_id:03X} | A={parsed['param_a']} B={parsed['param_b']} C={parsed['param_c']} D={parsed['param_d']}")
+
+            elif msg_type == "SIGNAL_INFO":
+                print(f"  [{msg_type}] CAN 0x{can_id:03X} | uptime={parsed['uptime_seconds']}s +{parsed['uptime_ms_part']}ms (total {parsed['uptime_total_ms']}ms)")
 
             elif msg_type == "SENSOR_CONTROL":
                 self.last_sensor_control = parsed
