@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-UMRR-0A Type 29 Radar Sensor - GUI Display
+UMRR-0A Type 29 Stop + Advance Radar Sensor - Data Display
 
-Cross-platform (macOS, Linux) radar visualization using PyQt6.
+Cross-platform radar visualization using PyQt6.
 Displays a PPI radar view with detected targets, plus all decoded
-sensor parameters, diagnostics, statistics, and environment data.
+sensor parameters, diagnostics and statistics.
 
 Requires: PyQt6, pyserial
 """
